@@ -3,11 +3,14 @@ import streamlit as st
 from azure.ai.agents import AgentsClient
 from azure.identity import DefaultAzureCredential
 
+for k in ("AZURE_TENANT_ID", "AZURE_CLIENT_ID", "AZURE_CLIENT_SECRET"):
+    if k in st.secrets and k not in os.environ:
+        os.environ[k] = st.secrets[k]
+
 st.set_page_config(page_title="Olist CX Intelligence", page_icon="📦")
 st.title("E-Commerce Fulfillment & CX Assistant")
 st.caption("Demo wrapper • Synthetic policy docs • Free-tier Azure quota applies")
 
-# Optional simple passcode gate for grading day
 gate = st.secrets.get("DEMO_PASSCODE", "")
 if gate and st.text_input("Enter demo passcode", type="password") != gate:
     st.stop()
@@ -38,7 +41,7 @@ if prompt:
         thread_id = st.session_state.thread_id
 
         client.messages.create(thread_id=thread_id, role="user", content=prompt)
-        run = client.runs.create_and_process(thread_id=thread_id, agent_id=agent_id)
+        client.runs.create_and_process(thread_id=thread_id, agent_id=agent_id)
 
         msgs = list(client.messages.list(thread_id=thread_id))
         reply = "No response returned."
