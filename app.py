@@ -39,7 +39,7 @@ if prompt:
             openai_client = project_client.get_openai_client()
 
             kwargs = {
-                "model": gpt-oss-120b,
+                "model": "gpt-oss-120b",
                 "input": prompt,
             }
             if st.session_state.get("previous_response_id"):
