@@ -1,6 +1,6 @@
 import os
 import streamlit as st
-from azure.ai.agents import AgentsClient
+from azure.ai.projects import AIProjectClient
 from azure.identity import DefaultAzureCredential
 
 for k in ("AZURE_TENANT_ID", "AZURE_CLIENT_ID", "AZURE_CLIENT_SECRET"):
@@ -16,7 +16,7 @@ if gate and st.text_input("Enter demo passcode", type="password") != gate:
     st.stop()
 
 if st.button("New Thread"):
-    st.session_state.pop("thread_id", None)
+    st.session_state.pop("previous_response_id", None)
     st.session_state.messages = []
 
 st.session_state.setdefault("messages", [])
@@ -32,26 +32,24 @@ if prompt:
 
     try:
         endpoint = st.secrets.get("PROJECT_ENDPOINT") or os.environ["PROJECT_ENDPOINT"]
-        agent_id = st.secrets.get("AGENT_ID") or os.environ["AGENT_ID"]
-        client = AgentsClient(endpoint=endpoint, credential=DefaultAzureCredential())
+        agent_name = st.secrets.get("AGENT_NAME") or os.environ["AGENT_NAME"]
 
-        if "thread_id" not in st.session_state:
-            thread = client.threads.create()
-            st.session_state.thread_id = thread.id
-        thread_id = st.session_state.thread_id
+        credential = DefaultAzureCredential()
+        with AIProjectClient(endpoint=endpoint, credential=credential) as project_client:
+            openai_client = project_client.get_openai_client()
 
-        client.messages.create(thread_id=thread_id, role="user", content=prompt)
-        client.runs.create_and_process(thread_id=thread_id, agent_id=agent_id)
+            kwargs = {
+                "model": agent_name,
+                "input": prompt,
+            }
+            if st.session_state.get("previous_response_id"):
+                kwargs["previous_response_id"] = st.session_state["previous_response_id"]
 
-        msgs = list(client.messages.list(thread_id=thread_id))
-        reply = "No response returned."
-        for msg in msgs:
-            if msg.role == "assistant" and msg.content:
-                part = msg.content[0]
-                reply = getattr(getattr(part, "text", None), "value", str(part))
-                break
+            resp = openai_client.responses.create(**kwargs)
+            st.session_state["previous_response_id"] = getattr(resp, "id", None)
+            reply = getattr(resp, "output_text", None) or str(resp)
     except Exception as e:
-        reply = f"Azure request issue (likely free-tier auth/quota): {e}"
+        reply = f"Azure request issue (check SDK version / RBAC / quota): {e}"
 
     st.session_state.messages.append({"role": "assistant", "content": reply})
     with st.chat_message("assistant"):
