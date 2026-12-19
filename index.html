@@ -1,0 +1,126 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>My AI Assistant</title>
+<style>
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  font-family: Arial, sans-serif;
+  background: #f4f6fb;
+  color: #202536;
+}
+header {
+  background: #172554;
+  color: white;
+  padding: 20px;
+  text-align: center;
+}
+main {
+  max-width: 760px;
+  margin: 25px auto;
+  padding: 15px;
+}
+#chat {
+  height: 65vh;
+  min-height: 350px;
+  overflow-y: auto;
+  background: white;
+  border-radius: 14px;
+  padding: 18px;
+  box-shadow: 0 3px 15px #00000010;
+}
+.message {
+  padding: 12px 15px;
+  border-radius: 12px;
+  margin: 12px 0;
+  max-width: 85%;
+  white-space: pre-wrap;
+  line-height: 1.5;
+}
+.bot { background: #edf1f8; }
+.user {
+  background: #2563eb;
+  color: white;
+  margin-left: auto;
+}
+form {
+  display: flex;
+  gap: 10px;
+  margin-top: 15px;
+}
+input {
+  flex: 1;
+  min-width: 0;
+  padding: 15px;
+  border: 1px solid #ccd2df;
+  border-radius: 10px;
+  font-size: 16px;
+}
+button {
+  border: 0;
+  border-radius: 10px;
+  padding: 14px 20px;
+  background: #2563eb;
+  color: white;
+  cursor: pointer;
+}
+button:disabled { opacity: .5; }
+</style>
+</head>
+<body>
+<header>
+  <h2>My AI Assistant</h2>
+  <p>Ask me anything</p>
+</header>
+<main>
+  <div id="chat" aria-live="polite">
+    <div class="message bot">
+      Hello! Welcome. How can I help you today?
+    </div>
+  </div>
+  <form id="form">
+    <input id="input" placeholder="Type your message..."
+      autocomplete="off" required>
+    <button id="send">Send</button>
+  </form>
+</main>
+<script>
+const form = document.getElementById("form");
+const input = document.getElementById("input");
+const chat = document.getElementById("chat");
+const send = document.getElementById("send");
+
+function addMessage(text, type) {
+  const div = document.createElement("div");
+  div.className = "message " + type;
+  div.textContent = text;
+  chat.appendChild(div);
+  chat.scrollTop = chat.scrollHeight;
+}
+
+form.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const message = input.value.trim();
+  if (!message) return;
+
+  addMessage(message, "user");
+  input.value = "";
+  send.disabled = true;
+
+  try {
+    // Backend connection will be added in the next step.
+    addMessage("The AI connection has not been configured yet.", "bot");
+  } catch (error) {
+    addMessage("Sorry, something went wrong.", "bot");
+  } finally {
+    send.disabled = false;
+    input.focus();
+  }
+});
+</script>
+</body>
+</html>
