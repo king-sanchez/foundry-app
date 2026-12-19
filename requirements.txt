@@ -1,3 +1,4 @@
 streamlit
-azure-ai-agents
+azure-ai-projects
+openai
 azure-identity
