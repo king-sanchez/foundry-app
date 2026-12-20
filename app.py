@@ -1,12 +1,9 @@
-import csv
-import io
 import json
 import mimetypes
 import os
 from pathlib import Path
 import re
 import time
-import matplotlib.pyplot as plt
 import streamlit as st
 from azure.ai.projects import AIProjectClient
 from azure.identity import DefaultAzureCredential
@@ -443,206 +440,25 @@ def extract_attachments(resp, openai_client, project_client) -> tuple[list[dict]
     return attachments, debug_refs, debug_payload
 
 
-def _extract_markdown_tables(markdown_text: str) -> list[tuple[str, list[str], list[list[str]]]]:
-    lines = (markdown_text or "").splitlines()
-    tables: list[tuple[str, list[str], list[list[str]]]] = []
-    i = 0
-    while i < len(lines) - 1:
-        if "|" in lines[i] and re.match(r"^\s*\|?[\s:-]+\|[\s|:-]*$", lines[i + 1]):
-            headers = [c.strip() for c in lines[i].strip().strip("|").split("|")]
-            i += 2
-            rows: list[list[str]] = []
-            while i < len(lines) and "|" in lines[i]:
-                cells = [c.strip() for c in lines[i].strip().strip("|").split("|")]
-                rows.append(cells)
-                i += 1
-            if headers and rows:
-                tables.append((f"table_{len(tables) + 1}.csv", headers, rows))
-        else:
-            i += 1
-    return tables
-
-
-def _extract_bullet_metrics(markdown_text: str) -> tuple[str, list[tuple[str, float]]]:
-    """Extract (label, numeric_value) pairs from bullet lines like '- On-Time/Early: ... ≈ 4.29'."""
-    metric_label = "Metric Value"
-    if "review score" in (markdown_text or "").lower():
-        metric_label = "Avg Review Score"
-    elif "late delivery" in (markdown_text or "").lower():
-        metric_label = "Late Delivery Rate"
-
-    pairs: list[tuple[str, float]] = []
-    seen_labels: set[str] = set()
-    for line in (markdown_text or "").splitlines():
-        m = re.match(
-            r"^\s*[-*]\s+([^:\n]{2,55}):\s*.*?(?:≈|=|:|\bto\b|\bof\b)?\s*([0-9]+(?:\.[0-9]+)?)\s*%?\s*$",
-            line.strip(),
-        )
-        if not m:
-            continue
-        label = m.group(1).strip()
-        try:
-            val = float(m.group(2))
-        except ValueError:
-            continue
-        if label.lower() in seen_labels:
-            continue
-        seen_labels.add(label.lower())
-        pairs.append((label, val))
-    return metric_label, pairs
-
-
-def _parse_numeric(val: str) -> float | None:
-    cleaned = re.sub(r"[^0-9.\-]", "", val or "")
-    if not cleaned or cleaned in (".", "-"):
-        return None
-    try:
-        return float(cleaned)
-    except ValueError:
-        return None
-
-
-def _build_bar_png(
-    labels: list[str], values: list[float], title: str, xlabel: str
-) -> bytes:
-    fig, ax = plt.subplots(figsize=(9, max(3.6, 0.55 * len(labels) + 1.4)))
-    fig.patch.set_facecolor("#0f1724")
-    ax.set_facecolor("#0f1724")
-    bars = ax.barh(labels[::-1], values[::-1], color="#7cc4fa")
-    ax.set_xlabel(xlabel, color="#eef2f7")
-    ax.set_title(title, color="#f8fafc", pad=12)
-    ax.tick_params(colors="#d6eeff")
-    for spine in ("top", "right"):
-        ax.spines[spine].set_visible(False)
-    for spine in ("bottom", "left"):
-        ax.spines[spine].set_color("#334155")
-    ax.bar_label(bars, fmt="%.2f", padding=4, color="#eef2f7", fontsize=8.5)
-    plt.tight_layout()
-    buf = io.BytesIO()
-    fig.savefig(buf, format="png", dpi=160)
-    plt.close(fig)
-    return buf.getvalue()
-
-
-def _render_fallback_chart_and_exports(reply_text: str, key_prefix: str) -> None:
-    tables = _extract_markdown_tables(reply_text)
-    chart_rendered = False
-    csv_buttons: list[tuple[str, bytes]] = []
-
-    for t_idx, (t_name, headers, rows) in enumerate(tables[:2]):
-        buf = io.StringIO()
-        writer = csv.writer(buf)
-        writer.writerow(headers)
-        writer.writerows(rows)
-        csv_buttons.append((t_name, buf.getvalue().encode("utf-8")))
-
-        if len(headers) >= 2 and len(rows) >= 2:
-            numeric_col = None
-            for col_i in range(1, len(headers)):
-                vals = [_parse_numeric(r[col_i]) for r in rows if len(r) > col_i]
-                if sum(v is not None for v in vals) >= max(2, len(rows) // 2):
-                    numeric_col = col_i
-                    break
-            if numeric_col is not None:
-                labels = [r[0][:30] for r in rows[:15] if r]
-                values = [_parse_numeric(r[numeric_col]) or 0.0 for r in rows[:15] if r]
-                png_bytes = _build_bar_png(
-                    labels,
-                    values,
-                    title=f"Rendered Chart — {headers[numeric_col]}",
-                    xlabel=headers[numeric_col],
-                )
-                st.image(
-                    png_bytes,
-                    caption=f"Frontend-rendered chart ({headers[numeric_col]})",
-                    use_container_width=True,
-                )
-                st.download_button(
-                    label=f"Download Chart PNG ({t_idx + 1})",
-                    data=png_bytes,
-                    file_name=f"olist_chart_{t_idx + 1}.png",
-                    mime="image/png",
-                    key=f"{key_prefix}_png_table_{t_idx}",
-                )
-                chart_rendered = True
-
-    if not chart_rendered and reply_text:
-        metric_label, pairs = _extract_bullet_metrics(reply_text)
-        if len(pairs) >= 2:
-            labels = [p[0][:30] for p in pairs[:15]]
-            values = [p[1] for p in pairs[:15]]
-            png_bytes = _build_bar_png(
-                labels,
-                values,
-                title=f"Rendered Chart — {metric_label}",
-                xlabel=metric_label,
-            )
-            st.image(
-                png_bytes,
-                caption=f"Frontend-rendered chart from extracted metrics ({metric_label})",
-                use_container_width=True,
-            )
-            st.download_button(
-                label="Download Chart PNG",
-                data=png_bytes,
-                file_name="olist_metrics_chart.png",
-                mime="image/png",
-                key=f"{key_prefix}_png_bullets",
-            )
-            # Also offer a CSV of the extracted metrics
-            m_buf = io.StringIO()
-            m_writer = csv.writer(m_buf)
-            m_writer.writerow(["Bucket / Item", metric_label])
-            m_writer.writerows(pairs)
-            csv_buttons.append(("extracted_metrics.csv", m_buf.getvalue().encode("utf-8")))
-            chart_rendered = True
-
-    if reply_text:
-        cols = st.columns(min(4, 1 + len(csv_buttons)))
-        cols[0].download_button(
-            label="Download Report (MD)",
-            data=reply_text.encode("utf-8"),
-            file_name="olist_cx_report.md",
-            mime="text/markdown",
-            key=f"{key_prefix}_md_fallback",
-        )
-        for c_idx, (c_name, c_bytes) in enumerate(csv_buttons[:3], start=1):
-            cols[c_idx].download_button(
-                label=f"Download {c_name}",
-                data=c_bytes,
-                file_name=c_name,
-                mime="text/csv",
-                key=f"{key_prefix}_csv_fallback_{c_idx}",
-            )
-
-    if not chart_rendered:
-        st.caption(
-            "Foundry returned no container file IDs, Markdown tables, or numeric bullets to plot."
-        )
-
-
-def render_attachments(
-    attachments: list[dict], reply_text: str, key_prefix: str
-) -> None:
-    if attachments:
-        for idx, att in enumerate(attachments):
-            filename = att["filename"]
-            data = att["data"]
-            mime = att.get("mime", "")
-            if mime.startswith("image/") or filename.lower().endswith(
-                (".png", ".jpg", ".jpeg", ".webp", ".gif")
-            ):
-                st.image(data, caption=filename, use_container_width=True)
-            st.download_button(
-                label=f"Download {filename}",
-                data=data,
-                file_name=filename,
-                mime=mime or "application/octet-stream",
-                key=f"{key_prefix}_{idx}_{att['file_id']}",
-            )
+def render_attachments(attachments: list[dict], key_prefix: str) -> None:
+    if not attachments:
         return
 
-    _render_fallback_chart_and_exports(reply_text, key_prefix=key_prefix)
+    for idx, att in enumerate(attachments):
+        filename = att["filename"]
+        data = att["data"]
+        mime = att.get("mime", "")
+        if mime.startswith("image/") or filename.lower().endswith(
+            (".png", ".jpg", ".jpeg", ".webp", ".gif")
+        ):
+            st.image(data, caption=filename, use_container_width=True)
+        st.download_button(
+            label=f"Download {filename}",
+            data=data,
+            file_name=filename,
+            mime=mime or "application/octet-stream",
+            key=f"{key_prefix}_{idx}_{att['file_id']}",
+        )
 
 
 def run_agent_turn(user_prompt: str) -> tuple[str, dict | None, list[dict], dict]:
@@ -766,7 +582,7 @@ st.markdown(
 
 starter_prompts = [
     "Summarize dataset coverage, row count, date range, and key SLA/delay columns.",
-    "Show a Markdown table of the top 10 sellers by late delivery rate and also attach a PNG chart.",
+    "Create a bar chart of late-delivery rates by category and attach the PNG.",
     "Identify top seller SLA breaches and how they correlate with low review scores.",
     "Propose 3 concrete operational fixes ranked by customer-impact potential.",
 ]
@@ -784,11 +600,7 @@ for i, msg in enumerate(st.session_state.messages):
     with st.chat_message(msg["role"]):
         st.markdown(msg["content"])
         if msg["role"] == "assistant":
-            render_attachments(
-                msg.get("attachments", []),
-                msg.get("content", ""),
-                key_prefix=f"hist_{i}",
-            )
+            render_attachments(msg.get("attachments", []), key_prefix=f"hist_{i}")
         if msg.get("meta") and show_telemetry:
             m = msg["meta"]
             st.caption(
@@ -824,7 +636,7 @@ if active_prompt:
                 debug_payload = {}
 
         st.markdown(reply)
-        render_attachments(attachments, reply, key_prefix=f"live_{turn_idx}")
+        render_attachments(attachments, key_prefix=f"live_{turn_idx}")
         if meta:
             st.session_state.last_meta = meta
             st.session_state.last_debug = debug_payload
