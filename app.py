@@ -1,10 +1,12 @@
+import json
 import mimetypes
-import os
 from pathlib import Path
+import re
 import time
 import streamlit as st
 from azure.ai.projects import AIProjectClient
 from azure.identity import DefaultAzureCredential
+import os
 
 # ---------------------------------------------------------------------------
 # 1. Credential Sync (Entra ID Service Principal -> env for DefaultAzureCredential)
@@ -99,10 +101,51 @@ def get_config() -> tuple[str, str]:
     return endpoint, agent_name
 
 
+def _to_dict(obj) -> dict:
+    if obj is None:
+        return {}
+    if isinstance(obj, dict):
+        return obj
+    if hasattr(obj, "model_dump"):
+        try:
+            dumped = obj.model_dump()
+            if isinstance(dumped, dict):
+                return dumped
+        except Exception:
+            pass
+    if hasattr(obj, "to_dict"):
+        try:
+            dumped = obj.to_dict()
+            if isinstance(dumped, dict):
+                return dumped
+        except Exception:
+            pass
+    return {}
+
+
+def _clean_sandbox_links(text: str) -> str:
+    # Replace [label](sandbox:/mnt/data/chart.png) with label
+    text = re.sub(r"\[([^\]]+)\]\(sandbox:[^)]+\)", r"\1", text)
+    # Remove bare (sandbox:/mnt/data/chart.png) or sandbox:/mnt/data/chart.png tokens
+    text = re.sub(r"\(\s*sandbox:[^)]+\)", "", text)
+    text = re.sub(r"\bsandbox:/[^\s)\]]+", "", text)
+    return text.strip()
+
+
+def _extract_sandbox_filenames(text: str) -> list[str]:
+    matches = re.findall(r"sandbox:(/[^\s)\]]+)", text or "")
+    names: list[str] = []
+    for path in matches:
+        name = Path(path).name
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
 def extract_reply(resp) -> str:
-    text = (getattr(resp, "output_text", None) or "").strip()
-    if text:
-        return text
+    raw_text = (getattr(resp, "output_text", None) or "").strip()
+    if raw_text:
+        return _clean_sandbox_links(raw_text)
 
     parts: list[str] = []
     for item in getattr(resp, "output", []) or []:
@@ -119,7 +162,7 @@ def extract_reply(resp) -> str:
                     parts.append(f"_Reasoning note: {s}_")
 
     if parts:
-        return "\n\n".join(parts).strip()
+        return _clean_sandbox_links("\n\n".join(parts).strip())
 
     return (
         "The agent completed without emitting final text (Code Interpreter or tool execution "
@@ -154,116 +197,265 @@ def extract_meta(resp, conversation_id: str, elapsed_s: float) -> dict:
     return meta
 
 
-def _guess_filename(file_id: str, path_hint: str | None = None) -> str:
+def _guess_filename(file_id: str, path_hint: str | None = None, mime: str | None = None) -> str:
     if path_hint:
         name = Path(path_hint).name
         if name:
             return name
     safe_id = file_id.replace("/", "_")
-    return f"{safe_id}.png" if "img" in safe_id.lower() else safe_id
+    if mime and mime.startswith("image/"):
+        ext = mimetypes.guess_extension(mime) or ".png"
+        if not safe_id.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".gif")):
+            return f"{safe_id}{ext}"
+    if "img" in safe_id.lower() and not safe_id.lower().endswith(".png"):
+        return f"{safe_id}.png"
+    return safe_id
+
+
+def _bytes_from_response_obj(res) -> bytes | None:
+    if res is None:
+        return None
+    if isinstance(res, (bytes, bytearray)):
+        return bytes(res)
+    if hasattr(res, "read"):
+        data = res.read()
+        return bytes(data) if data is not None else None
+    if hasattr(res, "content"):
+        data = res.content
+        if callable(data):
+            data = data()
+        return bytes(data) if data is not None else None
+    if hasattr(res, "text") and isinstance(res.text, str):
+        return res.text.encode("utf-8")
+    return None
 
 
 def _read_file_bytes(
-    openai_client, file_id: str, container_id: str | None = None
-) -> bytes | None:
+    openai_client,
+    project_client,
+    file_id: str,
+    container_id: str | None = None,
+) -> tuple[bytes | None, str | None]:
+    # 1. Container files content API (Responses / Code Interpreter)
     if container_id and hasattr(openai_client, "containers"):
         containers_api = openai_client.containers
         files_api = getattr(containers_api, "files", None)
         content_api = getattr(files_api, "content", None) if files_api else None
         if content_api and hasattr(content_api, "retrieve"):
-            try:
-                res = content_api.retrieve(file_id=file_id, container_id=container_id)
-                if hasattr(res, "read"):
-                    return res.read()
-                if hasattr(res, "content"):
-                    return bytes(res.content)
-                return bytes(res)
-            except Exception:
-                pass
+            for kwargs in (
+                {"file_id": file_id, "container_id": container_id},
+                {"container_id": container_id, "file_id": file_id},
+            ):
+                try:
+                    res = content_api.retrieve(**kwargs)
+                    data = _bytes_from_response_obj(res)
+                    if data:
+                        return data, "containers.files.content.retrieve"
+                except Exception:
+                    continue
 
+    # 2. Standard OpenAI Files API on the bound project client
     if hasattr(openai_client, "files") and hasattr(openai_client.files, "content"):
         try:
             res = openai_client.files.content(file_id)
-            if hasattr(res, "read"):
-                return res.read()
-            if hasattr(res, "content"):
-                return bytes(res.content)
-            return bytes(res)
+            data = _bytes_from_response_obj(res)
+            if data:
+                return data, "openai.files.content"
         except Exception:
             pass
 
-    return None
+    # 3. Foundry project client files fallback (if exposed)
+    if hasattr(project_client, "files") and hasattr(project_client.files, "get_content"):
+        try:
+            res = project_client.files.get_content(file_id)
+            data = _bytes_from_response_obj(res)
+            if data:
+                return data, "project.files.get_content"
+        except Exception:
+            pass
+
+    return None, None
 
 
-def extract_attachments(resp, openai_client) -> tuple[list[dict], list[dict]]:
+def _list_container_files(openai_client, container_id: str) -> list[dict]:
+    found: list[dict] = []
+    if not container_id or not hasattr(openai_client, "containers"):
+        return found
+    files_api = getattr(openai_client.containers, "files", None)
+    if not files_api or not hasattr(files_api, "list"):
+        return found
+    try:
+        listing = files_api.list(container_id=container_id)
+        items = getattr(listing, "data", None) or listing or []
+        for entry in items:
+            d = _to_dict(entry)
+            fid = d.get("id") or d.get("file_id") or getattr(entry, "id", None)
+            path = d.get("path") or d.get("filename") or getattr(entry, "path", None)
+            if fid:
+                found.append(
+                    {
+                        "file_id": str(fid),
+                        "container_id": container_id,
+                        "filename": Path(str(path)).name if path else str(fid),
+                    }
+                )
+    except Exception:
+        pass
+    return found
+
+
+def _collect_refs_from_dict(payload: dict, refs: list[tuple[str, str | None, str | None, str]], source: str) -> None:
+    def walk(node, container_hint: str | None = None):
+        if isinstance(node, dict):
+            local_container = (
+                node.get("container_id")
+                or (node.get("container", {}) or {}).get("id")
+                if isinstance(node.get("container"), dict)
+                else node.get("container_id")
+            ) or container_hint
+
+            node_type = str(node.get("type") or "")
+            if node_type in ("container_file_citation", "file_citation", "file_path"):
+                fid = node.get("file_id")
+                path_hint = node.get("filename") or node.get("path")
+                if fid:
+                    refs.append((str(fid), local_container, path_hint, f"{source}:{node_type}"))
+
+            # Direct file/image fields on output blocks
+            if node_type in ("image_generation_call", "file_output", "container_file"):
+                fid = node.get("file_id") or node.get("id")
+                path_hint = node.get("filename") or node.get("path")
+                if fid:
+                    refs.append((str(fid), local_container, path_hint, f"{source}:{node_type}"))
+
+            # Code interpreter outputs sometimes hold file_id / image_url / output files
+            if "file_ids" in node and isinstance(node["file_ids"], list):
+                for fid in node["file_ids"]:
+                    if fid:
+                        refs.append((str(fid), local_container, None, f"{source}:file_ids"))
+
+            for k, v in node.items():
+                if k in ("container_file_citation", "file_citation", "annotations", "content", "output", "outputs", "result", "results", "container"):
+                    walk(v, local_container)
+        elif isinstance(node, list):
+            for entry in node:
+                walk(entry, container_hint)
+
+    walk(payload)
+
+
+def extract_attachments(resp, openai_client, project_client) -> tuple[list[dict], list[dict], dict]:
+    resp_dict = _to_dict(resp)
+    raw_refs: list[tuple[str, str | None, str | None, str]] = []
+
+    # Collect from structured SDK objects first
+    for item in getattr(resp, "output", []) or []:
+        item_container = getattr(item, "container_id", None)
+        for content in getattr(item, "content", []) or []:
+            for ann in getattr(content, "annotations", []) or []:
+                ann_dict = _to_dict(ann)
+                nested = (
+                    ann_dict.get("container_file_citation")
+                    or ann_dict.get("file_citation")
+                    or ann_dict
+                )
+                fid = nested.get("file_id") or getattr(ann, "file_id", None)
+                cid = (
+                    nested.get("container_id")
+                    or getattr(ann, "container_id", None)
+                    or item_container
+                )
+                path_hint = (
+                    nested.get("filename")
+                    or nested.get("path")
+                    or getattr(ann, "filename", None)
+                    or getattr(ann, "path", None)
+                )
+                if fid:
+                    raw_refs.append((str(fid), cid, path_hint, "sdk:annotation"))
+
+        item_type = getattr(item, "type", None)
+        if item_type in ("image_generation_call", "file_output", "container_file"):
+            fid = getattr(item, "file_id", None) or getattr(item, "id", None)
+            if fid:
+                raw_refs.append((str(fid), item_container, None, f"sdk:{item_type}"))
+
+    # Also walk dumped JSON for nested structures the typed attrs might omit
+    _collect_refs_from_dict(resp_dict, raw_refs, source="dump")
+
+    # Discover any container IDs from tools / output so we can match sandbox filenames if needed
+    container_ids: list[str] = []
+    for _, cid, _, _ in raw_refs:
+        if cid and cid not in container_ids:
+            container_ids.append(cid)
+    for tool in getattr(resp, "tools", []) or []:
+        td = _to_dict(tool)
+        container = td.get("container")
+        if isinstance(container, dict) and container.get("id"):
+            cid = str(container["id"])
+            if cid not in container_ids:
+                container_ids.append(cid)
+
+    sandbox_names = _extract_sandbox_filenames(getattr(resp, "output_text", "") or "")
+    if sandbox_names and container_ids:
+        for cid in container_ids:
+            for entry in _list_container_files(openai_client, cid):
+                if entry["filename"] in sandbox_names:
+                    raw_refs.append(
+                        (entry["file_id"], cid, entry["filename"], "container_list_match")
+                    )
+
     seen: set[tuple[str | None, str]] = set()
     attachments: list[dict] = []
     debug_refs: list[dict] = []
 
-    def add_ref(
-        file_id: str | None,
-        container_id: str | None = None,
-        path_hint: str | None = None,
-        source: str = "annotation",
-    ) -> None:
-        if not file_id:
-            return
-        key = (container_id, file_id)
+    for fid, cid, path_hint, source in raw_refs:
+        key = (cid, fid)
         if key in seen:
-            return
+            continue
         seen.add(key)
 
-        raw = _read_file_bytes(
-            openai_client, file_id=file_id, container_id=container_id
+        raw_bytes, method = _read_file_bytes(
+            openai_client, project_client, file_id=fid, container_id=cid
         )
-        filename = _guess_filename(file_id, path_hint)
+        filename = _guess_filename(fid, path_hint)
         mime, _ = mimetypes.guess_type(filename)
+        if not mime and raw_bytes and raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+            mime = "image/png"
+            if not filename.lower().endswith(".png"):
+                filename = f"{filename}.png"
 
         debug_refs.append(
             {
                 "source": source,
-                "file_id": file_id,
-                "container_id": container_id,
+                "file_id": fid,
+                "container_id": cid,
                 "filename": filename,
-                "downloaded": bool(raw),
+                "downloaded": bool(raw_bytes),
+                "method": method,
             }
         )
 
-        if not raw:
-            return
+        if not raw_bytes:
+            continue
 
         attachments.append(
             {
-                "file_id": file_id,
-                "container_id": container_id,
+                "file_id": fid,
+                "container_id": cid,
                 "filename": filename,
                 "mime": mime or "application/octet-stream",
-                "data": raw,
+                "data": raw_bytes,
             }
         )
 
-    for item in getattr(resp, "output", []) or []:
-        for content in getattr(item, "content", []) or []:
-            for ann in getattr(content, "annotations", []) or []:
-                if isinstance(ann, dict):
-                    file_id = ann.get("file_id")
-                    container_id = ann.get("container_id")
-                    path_hint = ann.get("filename") or ann.get("path")
-                else:
-                    file_id = getattr(ann, "file_id", None)
-                    container_id = getattr(ann, "container_id", None)
-                    path_hint = getattr(ann, "filename", None) or getattr(
-                        ann, "path", None
-                    )
-                add_ref(file_id, container_id, path_hint, source="annotation")
-
-        item_type = getattr(item, "type", None)
-        if item_type in ("image_generation_call", "file_output", "container_file"):
-            file_id = getattr(item, "file_id", None) or getattr(item, "id", None)
-            container_id = getattr(item, "container_id", None)
-            add_ref(file_id, container_id, source=f"output:{item_type}")
-
-    return attachments, debug_refs
+    debug_payload = {
+        "output_types": [getattr(i, "type", None) for i in (getattr(resp, "output", []) or [])],
+        "container_ids_seen": container_ids,
+        "sandbox_filenames_seen": sandbox_names,
+        "response_excerpt": json.loads(json.dumps(resp_dict, default=str)) if resp_dict else {},
+    }
+    return attachments, debug_refs, debug_payload
 
 
 def render_attachments(attachments: list[dict], key_prefix: str) -> None:
@@ -272,7 +464,7 @@ def render_attachments(attachments: list[dict], key_prefix: str) -> None:
         data = att["data"]
         mime = att.get("mime", "")
         if mime.startswith("image/") or filename.lower().endswith(
-            (".png", ".jpg", ".jpeg", ".webp")
+            (".png", ".jpg", ".jpeg", ".webp", ".gif")
         ):
             st.image(data, caption=filename, use_container_width=True)
         st.download_button(
@@ -284,13 +476,14 @@ def render_attachments(attachments: list[dict], key_prefix: str) -> None:
         )
 
 
-def run_agent_turn(user_prompt: str) -> tuple[str, dict | None, list[dict]]:
+def run_agent_turn(user_prompt: str) -> tuple[str, dict | None, list[dict], dict]:
     endpoint, agent_name = get_config()
     if not endpoint:
         return (
             "Missing `PROJECT_ENDPOINT` in Streamlit Secrets or environment variables.",
             None,
             [],
+            {},
         )
 
     start = time.perf_counter()
@@ -316,12 +509,14 @@ def run_agent_turn(user_prompt: str) -> tuple[str, dict | None, list[dict]]:
         )
 
         reply = extract_reply(response)
-        attachments, debug_refs = extract_attachments(response, openai_client)
+        attachments, debug_refs, debug_payload = extract_attachments(
+            response, openai_client, project_client
+        )
 
     elapsed = time.perf_counter() - start
     meta = extract_meta(response, conversation_id, elapsed)
     meta["attachment_refs"] = debug_refs
-    return reply, meta, attachments
+    return reply, meta, attachments, debug_payload
 
 
 # ---------------------------------------------------------------------------
@@ -330,6 +525,7 @@ def run_agent_turn(user_prompt: str) -> tuple[str, dict | None, list[dict]]:
 st.session_state.setdefault("messages", [])
 st.session_state.setdefault("pending_prompt", None)
 st.session_state.setdefault("last_meta", None)
+st.session_state.setdefault("last_debug", None)
 
 endpoint_val, agent_val = get_config()
 
@@ -342,9 +538,11 @@ with st.sidebar:
         st.session_state.pop("conversation_id", None)
         st.session_state.messages = []
         st.session_state.last_meta = None
+        st.session_state.last_debug = None
         st.rerun()
 
     show_telemetry = st.toggle("Live telemetry & JSON", value=True)
+    show_raw_debug = st.toggle("Inspect raw response payload", value=False)
 
     st.divider()
     st.markdown("### 📋 Assignment Scope")
@@ -363,6 +561,10 @@ with st.sidebar:
     if show_telemetry and st.session_state.get("last_meta"):
         st.markdown("### 📡 Last Turn")
         st.json(st.session_state["last_meta"])
+
+    if show_raw_debug and st.session_state.get("last_debug"):
+        st.markdown("### 🧪 Raw Response Debug")
+        st.json(st.session_state["last_debug"])
 
 # ---------------------------------------------------------------------------
 # 6. Hero Header & Quick Prompts
@@ -432,18 +634,26 @@ if active_prompt:
     with st.chat_message("assistant"):
         with st.spinner("Running Foundry agent & Code Interpreter..."):
             try:
-                reply, meta, attachments = run_agent_turn(active_prompt)
+                reply, meta, attachments, debug_payload = run_agent_turn(active_prompt)
             except Exception as exc:
                 reply = (
                     f"Azure request issue (check RBAC, endpoint, or agent binding): `{exc}`"
                 )
                 meta = None
                 attachments = []
+                debug_payload = {}
 
         st.markdown(reply)
         render_attachments(attachments, key_prefix=f"live_{turn_idx}")
+        if not attachments and "sandbox" in (reply or "").lower():
+            st.info(
+                "The model referenced a sandbox file, but no downloadable file ID was returned "
+                "in the response payload. Toggle **Inspect raw response payload** in the sidebar "
+                "to confirm whether your Foundry preview exposes container file downloads."
+            )
         if meta:
             st.session_state.last_meta = meta
+            st.session_state.last_debug = debug_payload
             if show_telemetry:
                 st.caption(
                     f"Model: `{meta.get('model')}` • Status: `{meta.get('status')}` • "
