@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import time
+import matplotlib.pyplot as plt
 import streamlit as st
 from azure.ai.projects import AIProjectClient
 from azure.identity import DefaultAzureCredential
@@ -108,20 +109,15 @@ def _to_dict(obj) -> dict:
         return {}
     if isinstance(obj, dict):
         return obj
-    if hasattr(obj, "model_dump"):
-        try:
-            dumped = obj.model_dump()
-            if isinstance(dumped, dict):
-                return dumped
-        except Exception:
-            pass
-    if hasattr(obj, "to_dict"):
-        try:
-            dumped = obj.to_dict()
-            if isinstance(dumped, dict):
-                return dumped
-        except Exception:
-            pass
+    for attr in ("model_dump", "to_dict"):
+        fn = getattr(obj, attr, None)
+        if callable(fn):
+            try:
+                dumped = fn()
+                if isinstance(dumped, dict):
+                    return dumped
+            except Exception:
+                pass
     return {}
 
 
@@ -390,12 +386,9 @@ def extract_attachments(resp, openai_client, project_client) -> tuple[list[dict]
 
     _collect_refs_and_containers(resp_dict, raw_refs, container_ids, source="dump")
 
-    # Pull all files from any discovered Code Interpreter container so un-cited artifacts still download
     for cid in container_ids:
         for entry in _list_container_files(openai_client, cid):
-            raw_refs.append(
-                (entry["file_id"], cid, entry["filename"], "container_list")
-            )
+            raw_refs.append((entry["file_id"], cid, entry["filename"], "container_list"))
 
     seen: set[tuple[str | None, str]] = set()
     attachments: list[dict] = []
@@ -449,53 +442,98 @@ def extract_attachments(resp, openai_client, project_client) -> tuple[list[dict]
     return attachments, debug_refs, debug_payload
 
 
-def _extract_markdown_tables_as_csvs(markdown_text: str) -> list[tuple[str, str]]:
+def _extract_markdown_tables(markdown_text: str) -> list[tuple[str, list[str], list[list[str]]]]:
     lines = (markdown_text or "").splitlines()
-    tables: list[tuple[str, str]] = []
+    tables: list[tuple[str, list[str], list[list[str]]]] = []
     i = 0
     while i < len(lines) - 1:
         if "|" in lines[i] and re.match(r"^\s*\|?[\s:-]+\|[\s|:-]*$", lines[i + 1]):
-            block = [lines[i]]
+            headers = [c.strip() for c in lines[i].strip().strip("|").split("|")]
             i += 2
+            rows: list[list[str]] = []
             while i < len(lines) and "|" in lines[i]:
-                block.append(lines[i])
-                i += 1
-            rows = []
-            for row in block:
-                cells = [c.strip() for c in row.strip().strip("|").split("|")]
+                cells = [c.strip() for c in lines[i].strip().strip("|").split("|")]
                 rows.append(cells)
-            if len(rows) >= 2:
-                buf = io.StringIO()
-                writer = csv.writer(buf)
-                writer.writerows(rows)
-                tables.append((f"table_{len(tables) + 1}.csv", buf.getvalue()))
+                i += 1
+            if headers and rows:
+                tables.append((f"table_{len(tables) + 1}.csv", headers, rows))
         else:
             i += 1
     return tables
 
 
-def render_attachments(
-    attachments: list[dict], reply_text: str, key_prefix: str
-) -> None:
-    for idx, att in enumerate(attachments):
-        filename = att["filename"]
-        data = att["data"]
-        mime = att.get("mime", "")
-        if mime.startswith("image/") or filename.lower().endswith(
-            (".png", ".jpg", ".jpeg", ".webp", ".gif")
-        ):
-            st.image(data, caption=filename, use_container_width=True)
-        st.download_button(
-            label=f"Download {filename}",
-            data=data,
-            file_name=filename,
-            mime=mime or "application/octet-stream",
-            key=f"{key_prefix}_{idx}_{att['file_id']}",
-        )
+def _parse_numeric(val: str) -> float | None:
+    cleaned = re.sub(r"[^0-9.\-]", "", val or "")
+    if not cleaned or cleaned in (".", "-"):
+        return None
+    try:
+        return float(cleaned)
+    except ValueError:
+        return None
 
-    if not attachments and reply_text:
-        tables = _extract_markdown_tables_as_csvs(reply_text)
-        cols = st.columns(min(3, 1 + len(tables)))
+
+def _render_fallback_chart_and_exports(
+    reply_text: str, key_prefix: str
+) -> None:
+    tables = _extract_markdown_tables(reply_text)
+    chart_rendered = False
+
+    for t_idx, (t_name, headers, rows) in enumerate(tables[:2]):
+        if len(headers) >= 2 and len(rows) >= 2:
+            labels = [r[0] for r in rows if len(r) >= 2]
+            numeric_col = None
+            for col_i in range(1, len(headers)):
+                vals = [_parse_numeric(r[col_i]) for r in rows if len(r) > col_i]
+                if sum(v is not None for v in vals) >= max(2, len(rows) // 2):
+                    numeric_col = col_i
+                    break
+            if numeric_col is not None:
+                values = [_parse_numeric(r[numeric_col]) or 0.0 for r in rows[:15]]
+                labels = [r[0][:28] for r in rows[:15]]
+                fig, ax = plt.subplots(figsize=(9, 4.2))
+                fig.patch.set_facecolor("#0f1724")
+                ax.set_facecolor("#0f1724")
+                bars = ax.barh(labels[::-1], values[::-1], color="#7cc4fa")
+                ax.set_xlabel(headers[numeric_col], color="#eef2f7")
+                ax.set_title(f"Rendered Chart — {headers[numeric_col]}", color="#f8fafc")
+                ax.tick_params(colors="#d6eeff")
+                for spine in ("top", "right"):
+                    ax.spines[spine].set_visible(False)
+                for spine in ("bottom", "left"):
+                    ax.spines[spine].set_color("#334155")
+                ax.bar_label(bars, fmt="%.2f", padding=3, color="#eef2f7", fontsize=8)
+                plt.tight_layout()
+
+                png_buf = io.BytesIO()
+                fig.savefig(png_buf, format="png", dpi=160)
+                plt.close(fig)
+                png_bytes = png_buf.getvalue()
+
+                st.image(
+                    png_bytes,
+                    caption=f"Frontend-rendered fallback chart ({headers[numeric_col]})",
+                    use_container_width=True,
+                )
+                st.download_button(
+                    label=f"Download Chart PNG ({t_idx + 1})",
+                    data=png_bytes,
+                    file_name=f"olist_chart_{t_idx + 1}.png",
+                    mime="image/png",
+                    key=f"{key_prefix}_png_fallback_{t_idx}",
+                )
+                chart_rendered = True
+
+    if reply_text:
+        buf = io.StringIO()
+        csv_buttons: list[tuple[str, bytes]] = []
+        for t_name, headers, rows in tables[:3]:
+            buf = io.StringIO()
+            writer = csv.writer(buf)
+            writer.writerow(headers)
+            writer.writerows(rows)
+            csv_buttons.append((t_name, buf.getvalue().encode("utf-8")))
+
+        cols = st.columns(min(4, 1 + len(csv_buttons)))
         cols[0].download_button(
             label="Download Report (MD)",
             data=reply_text.encode("utf-8"),
@@ -503,14 +541,44 @@ def render_attachments(
             mime="text/markdown",
             key=f"{key_prefix}_md_fallback",
         )
-        for t_idx, (t_name, t_csv) in enumerate(tables[:2], start=1):
-            cols[t_idx].download_button(
-                label=f"Download {t_name}",
-                data=t_csv.encode("utf-8"),
-                file_name=t_name,
+        for c_idx, (c_name, c_bytes) in enumerate(csv_buttons[:3], start=1):
+            cols[c_idx].download_button(
+                label=f"Download {c_name}",
+                data=c_bytes,
+                file_name=c_name,
                 mime="text/csv",
-                key=f"{key_prefix}_csv_fallback_{t_idx}",
+                key=f"{key_prefix}_csv_fallback_{c_idx}",
             )
+
+    if not chart_rendered:
+        st.caption(
+            "Foundry returned no downloadable container file IDs and no Markdown table to plot. "
+            "Ask for a Markdown table of values or open the Foundry Playground tab for the raw PNG."
+        )
+
+
+def render_attachments(
+    attachments: list[dict], reply_text: str, key_prefix: str
+) -> None:
+    if attachments:
+        for idx, att in enumerate(attachments):
+            filename = att["filename"]
+            data = att["data"]
+            mime = att.get("mime", "")
+            if mime.startswith("image/") or filename.lower().endswith(
+                (".png", ".jpg", ".jpeg", ".webp", ".gif")
+            ):
+                st.image(data, caption=filename, use_container_width=True)
+            st.download_button(
+                label=f"Download {filename}",
+                data=data,
+                file_name=filename,
+                mime=mime or "application/octet-stream",
+                key=f"{key_prefix}_{idx}_{att['file_id']}",
+            )
+        return
+
+    _render_fallback_chart_and_exports(reply_text, key_prefix=key_prefix)
 
 
 def run_agent_turn(user_prompt: str) -> tuple[str, dict | None, list[dict], dict]:
@@ -634,7 +702,7 @@ st.markdown(
 
 starter_prompts = [
     "Summarize dataset coverage, row count, date range, and key SLA/delay columns.",
-    "Create a bar chart of late-delivery rates by category and attach the PNG.",
+    "Show a Markdown table of the top 10 sellers by late delivery rate and also attach a PNG chart.",
     "Identify top seller SLA breaches and how they correlate with low review scores.",
     "Propose 3 concrete operational fixes ranked by customer-impact potential.",
 ]
@@ -693,11 +761,6 @@ if active_prompt:
 
         st.markdown(reply)
         render_attachments(attachments, reply, key_prefix=f"live_{turn_idx}")
-        if not attachments:
-            st.caption(
-                "No container file IDs were returned in this response; Markdown/CSV export "
-                "buttons are provided above. Toggle **Inspect raw response payload** to verify."
-            )
         if meta:
             st.session_state.last_meta = meta
             st.session_state.last_debug = debug_payload
