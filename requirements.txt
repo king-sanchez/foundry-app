@@ -2,3 +2,4 @@ streamlit
 azure-ai-projects>=2.1.0
 openai
 azure-identity
+matplotlib
