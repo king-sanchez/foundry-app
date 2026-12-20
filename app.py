@@ -1,4 +1,6 @@
+import mimetypes
 import os
+from pathlib import Path
 import time
 import streamlit as st
 from azure.ai.projects import AIProjectClient
@@ -63,17 +65,10 @@ st.markdown(
         .pill {
             background: rgba(124, 196, 250, 0.12);
             border: 1px solid rgba(124, 196, 250, 0.28);
-            color: #d6EEff;
+            color: #d6eeff;
             border-radius: 999px;
             padding: 0.22rem 0.7rem;
             font-size: 0.78rem;
-        }
-        .telemetry-box {
-            background: rgba(15, 23, 36, 0.75);
-            border: 1px solid rgba(148, 184, 218, 0.16);
-            border-radius: 12px;
-            padding: 0.75rem 0.9rem;
-            font-size: 0.82rem;
         }
     </style>
     """,
@@ -93,16 +88,14 @@ if gate:
 
 
 def get_config() -> tuple[str, str]:
-    endpoint = (
-        str(st.secrets.get("PROJECT_ENDPOINT") or os.environ.get("PROJECT_ENDPOINT") or "").strip()
-    )
-    agent_name = (
-        str(
-            st.secrets.get("AGENT_NAME")
-            or os.environ.get("AGENT_NAME")
-            or "olist-cx-agent"
-        ).strip()
-    )
+    endpoint = str(
+        st.secrets.get("PROJECT_ENDPOINT") or os.environ.get("PROJECT_ENDPOINT") or ""
+    ).strip()
+    agent_name = str(
+        st.secrets.get("AGENT_NAME")
+        or os.environ.get("AGENT_NAME")
+        or "retail-agent-OO7"
+    ).strip()
     return endpoint, agent_name
 
 
@@ -161,10 +154,144 @@ def extract_meta(resp, conversation_id: str, elapsed_s: float) -> dict:
     return meta
 
 
-def run_agent_turn(user_prompt: str) -> tuple[str, dict | None]:
+def _guess_filename(file_id: str, path_hint: str | None = None) -> str:
+    if path_hint:
+        name = Path(path_hint).name
+        if name:
+            return name
+    safe_id = file_id.replace("/", "_")
+    return f"{safe_id}.png" if "img" in safe_id.lower() else safe_id
+
+
+def _read_file_bytes(
+    openai_client, file_id: str, container_id: str | None = None
+) -> bytes | None:
+    if container_id and hasattr(openai_client, "containers"):
+        containers_api = openai_client.containers
+        files_api = getattr(containers_api, "files", None)
+        content_api = getattr(files_api, "content", None) if files_api else None
+        if content_api and hasattr(content_api, "retrieve"):
+            try:
+                res = content_api.retrieve(file_id=file_id, container_id=container_id)
+                if hasattr(res, "read"):
+                    return res.read()
+                if hasattr(res, "content"):
+                    return bytes(res.content)
+                return bytes(res)
+            except Exception:
+                pass
+
+    if hasattr(openai_client, "files") and hasattr(openai_client.files, "content"):
+        try:
+            res = openai_client.files.content(file_id)
+            if hasattr(res, "read"):
+                return res.read()
+            if hasattr(res, "content"):
+                return bytes(res.content)
+            return bytes(res)
+        except Exception:
+            pass
+
+    return None
+
+
+def extract_attachments(resp, openai_client) -> tuple[list[dict], list[dict]]:
+    seen: set[tuple[str | None, str]] = set()
+    attachments: list[dict] = []
+    debug_refs: list[dict] = []
+
+    def add_ref(
+        file_id: str | None,
+        container_id: str | None = None,
+        path_hint: str | None = None,
+        source: str = "annotation",
+    ) -> None:
+        if not file_id:
+            return
+        key = (container_id, file_id)
+        if key in seen:
+            return
+        seen.add(key)
+
+        raw = _read_file_bytes(
+            openai_client, file_id=file_id, container_id=container_id
+        )
+        filename = _guess_filename(file_id, path_hint)
+        mime, _ = mimetypes.guess_type(filename)
+
+        debug_refs.append(
+            {
+                "source": source,
+                "file_id": file_id,
+                "container_id": container_id,
+                "filename": filename,
+                "downloaded": bool(raw),
+            }
+        )
+
+        if not raw:
+            return
+
+        attachments.append(
+            {
+                "file_id": file_id,
+                "container_id": container_id,
+                "filename": filename,
+                "mime": mime or "application/octet-stream",
+                "data": raw,
+            }
+        )
+
+    for item in getattr(resp, "output", []) or []:
+        for content in getattr(item, "content", []) or []:
+            for ann in getattr(content, "annotations", []) or []:
+                if isinstance(ann, dict):
+                    file_id = ann.get("file_id")
+                    container_id = ann.get("container_id")
+                    path_hint = ann.get("filename") or ann.get("path")
+                else:
+                    file_id = getattr(ann, "file_id", None)
+                    container_id = getattr(ann, "container_id", None)
+                    path_hint = getattr(ann, "filename", None) or getattr(
+                        ann, "path", None
+                    )
+                add_ref(file_id, container_id, path_hint, source="annotation")
+
+        item_type = getattr(item, "type", None)
+        if item_type in ("image_generation_call", "file_output", "container_file"):
+            file_id = getattr(item, "file_id", None) or getattr(item, "id", None)
+            container_id = getattr(item, "container_id", None)
+            add_ref(file_id, container_id, source=f"output:{item_type}")
+
+    return attachments, debug_refs
+
+
+def render_attachments(attachments: list[dict], key_prefix: str) -> None:
+    for idx, att in enumerate(attachments):
+        filename = att["filename"]
+        data = att["data"]
+        mime = att.get("mime", "")
+        if mime.startswith("image/") or filename.lower().endswith(
+            (".png", ".jpg", ".jpeg", ".webp")
+        ):
+            st.image(data, caption=filename, use_container_width=True)
+        st.download_button(
+            label=f"Download {filename}",
+            data=data,
+            file_name=filename,
+            mime=mime or "application/octet-stream",
+            key=f"{key_prefix}_{idx}_{att['file_id']}",
+        )
+
+
+def run_agent_turn(user_prompt: str) -> tuple[str, dict | None, list[dict]]:
     endpoint, agent_name = get_config()
     if not endpoint:
-        return "Missing `PROJECT_ENDPOINT` in Streamlit Secrets or environment variables.", None
+        return (
+            "Missing `PROJECT_ENDPOINT` in Streamlit Secrets or environment variables.",
+            None,
+            [],
+        )
 
     start = time.perf_counter()
     with (
@@ -188,8 +315,13 @@ def run_agent_turn(user_prompt: str) -> tuple[str, dict | None]:
             input=[{"role": "user", "content": user_prompt}],
         )
 
+        reply = extract_reply(response)
+        attachments, debug_refs = extract_attachments(response, openai_client)
+
     elapsed = time.perf_counter() - start
-    return extract_reply(response), extract_meta(response, conversation_id, elapsed)
+    meta = extract_meta(response, conversation_id, elapsed)
+    meta["attachment_refs"] = debug_refs
+    return reply, meta, attachments
 
 
 # ---------------------------------------------------------------------------
@@ -256,7 +388,7 @@ st.markdown(
 
 starter_prompts = [
     "Summarize dataset coverage, row count, date range, and key SLA/delay columns.",
-    "Which product categories or regions show the highest late-delivery rate?",
+    "Create a bar chart of late-delivery rates by category and attach the PNG.",
     "Identify top seller SLA breaches and how they correlate with low review scores.",
     "Propose 3 concrete operational fixes ranked by customer-impact potential.",
 ]
@@ -270,9 +402,11 @@ for idx, text in enumerate(starter_prompts):
 # ---------------------------------------------------------------------------
 # 7. Chat Transcript
 # ---------------------------------------------------------------------------
-for msg in st.session_state.messages:
+for i, msg in enumerate(st.session_state.messages):
     with st.chat_message(msg["role"]):
         st.markdown(msg["content"])
+        if msg["role"] == "assistant":
+            render_attachments(msg.get("attachments", []), key_prefix=f"hist_{i}")
         if msg.get("meta") and show_telemetry:
             m = msg["meta"]
             st.caption(
@@ -283,7 +417,9 @@ for msg in st.session_state.messages:
 # ---------------------------------------------------------------------------
 # 8. Input & Execution
 # ---------------------------------------------------------------------------
-typed_prompt = st.chat_input("Ask about Olist delays, seller SLAs, review scores, or cohorts...")
+typed_prompt = st.chat_input(
+    "Ask about Olist delays, seller SLAs, review scores, or charts..."
+)
 active_prompt = typed_prompt or st.session_state.pending_prompt
 st.session_state.pending_prompt = None
 
@@ -292,15 +428,20 @@ if active_prompt:
     with st.chat_message("user"):
         st.markdown(active_prompt)
 
+    turn_idx = len(st.session_state.messages)
     with st.chat_message("assistant"):
         with st.spinner("Running Foundry agent & Code Interpreter..."):
             try:
-                reply, meta = run_agent_turn(active_prompt)
+                reply, meta, attachments = run_agent_turn(active_prompt)
             except Exception as exc:
-                reply = f"Azure request issue (check RBAC, endpoint, or agent binding): `{exc}`"
+                reply = (
+                    f"Azure request issue (check RBAC, endpoint, or agent binding): `{exc}`"
+                )
                 meta = None
+                attachments = []
 
         st.markdown(reply)
+        render_attachments(attachments, key_prefix=f"live_{turn_idx}")
         if meta:
             st.session_state.last_meta = meta
             if show_telemetry:
@@ -310,5 +451,10 @@ if active_prompt:
                 )
 
     st.session_state.messages.append(
-        {"role": "assistant", "content": reply, "meta": meta}
+        {
+            "role": "assistant",
+            "content": reply,
+            "meta": meta,
+            "attachments": attachments,
+        }
     )
