@@ -2,8 +2,9 @@ import json
 import mimetypes
 import os
 from pathlib import Path
-import re
 import time
+from urllib.parse import urlparse
+import requests
 import streamlit as st
 from azure.ai.projects import AIProjectClient
 from azure.identity import DefaultAzureCredential
@@ -118,18 +119,10 @@ def _to_dict(obj) -> dict:
     return {}
 
 
-def _clean_sandbox_links(text: str) -> str:
-    text = re.sub(r"\[([^\]]+)\]\(sandbox:[^)]+\)", r"\1", text)
-    text = re.sub(r"\(\s*sandbox:[^)]+\)", "", text)
-    text = re.sub(r"\bsandbox:/[^\s)\]]+", "", text)
-    text = re.sub(r"\[Bar chart visualization above\]", "", text, flags=re.IGNORECASE)
-    return text.strip()
-
-
-def extract_reply(resp) -> str:
+def extract_reply_exact(resp) -> str:
     raw_text = (getattr(resp, "output_text", None) or "").strip()
     if raw_text:
-        return _clean_sandbox_links(raw_text)
+        return raw_text
 
     parts: list[str] = []
     for item in getattr(resp, "output", []) or []:
@@ -146,7 +139,7 @@ def extract_reply(resp) -> str:
                     parts.append(f"_Reasoning note: {s}_")
 
     if parts:
-        return _clean_sandbox_links("\n\n".join(parts).strip())
+        return "\n\n".join(parts).strip()
 
     return (
         "The agent completed without emitting final text (Code Interpreter or tool execution "
@@ -181,21 +174,6 @@ def extract_meta(resp, conversation_id: str, elapsed_s: float) -> dict:
     return meta
 
 
-def _guess_filename(file_id: str, path_hint: str | None = None, mime: str | None = None) -> str:
-    if path_hint:
-        name = Path(path_hint).name
-        if name:
-            return name
-    safe_id = file_id.replace("/", "_")
-    if mime and mime.startswith("image/"):
-        ext = mimetypes.guess_extension(mime) or ".png"
-        if not safe_id.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".gif")):
-            return f"{safe_id}{ext}"
-    if "img" in safe_id.lower() and not safe_id.lower().endswith(".png"):
-        return f"{safe_id}.png"
-    return safe_id
-
-
 def _bytes_from_response_obj(res) -> bytes | None:
     if res is None:
         return None
@@ -214,12 +192,67 @@ def _bytes_from_response_obj(res) -> bytes | None:
     return None
 
 
+def _bearer_token(credential: DefaultAzureCredential) -> str | None:
+    try:
+        token = credential.get_token("https://ai.azure.com/.default")
+        return token.token
+    except Exception:
+        try:
+            token = credential.get_token("https://cognitiveservices.azure.com/.default")
+            return token.token
+        except Exception:
+            return None
+
+
+def _rest_probe_file(
+    endpoint: str,
+    token: str | None,
+    file_id: str,
+    container_id: str | None = None,
+) -> tuple[bytes | None, dict]:
+    if not token:
+        return None, {"rest_error": "no_bearer_token"}
+
+    parsed = urlparse(endpoint)
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    headers = {"Authorization": f"Bearer {token}"}
+    candidates = []
+    if container_id:
+        candidates.extend(
+            [
+                f"{origin}/openai/v1/containers/{container_id}/files/{file_id}/content",
+                f"{endpoint.rstrip('/')}/openai/v1/containers/{container_id}/files/{file_id}/content",
+            ]
+        )
+    candidates.extend(
+        [
+            f"{origin}/openai/v1/files/{file_id}/content",
+            f"{endpoint.rstrip('/')}/files/{file_id}/content",
+        ]
+    )
+
+    attempts = []
+    for url in candidates:
+        try:
+            r = requests.get(url, headers=headers, timeout=20)
+            attempts.append({"url": url, "status": r.status_code})
+            if r.status_code == 200 and r.content:
+                return bytes(r.content), {"rest_url": url, "status": 200}
+        except Exception as exc:
+            attempts.append({"url": url, "error": str(exc)})
+    return None, {"rest_attempts": attempts}
+
+
 def _read_file_bytes(
     openai_client,
     project_client,
+    endpoint: str,
+    token: str | None,
     file_id: str,
     container_id: str | None = None,
-) -> tuple[bytes | None, str | None]:
+) -> tuple[bytes | None, str | None, dict]:
+    diag: dict = {}
+
     if container_id and hasattr(openai_client, "containers"):
         containers_api = openai_client.containers
         files_api = getattr(containers_api, "files", None)
@@ -233,29 +266,34 @@ def _read_file_bytes(
                     res = content_api.retrieve(**kwargs)
                     data = _bytes_from_response_obj(res)
                     if data:
-                        return data, "containers.files.content.retrieve"
-                except Exception:
-                    continue
+                        return data, "containers.files.content.retrieve", diag
+                except Exception as exc:
+                    diag["sdk_container_err"] = str(exc)
 
     if hasattr(openai_client, "files") and hasattr(openai_client.files, "content"):
         try:
             res = openai_client.files.content(file_id)
             data = _bytes_from_response_obj(res)
             if data:
-                return data, "openai.files.content"
-        except Exception:
-            pass
+                return data, "openai.files.content", diag
+        except Exception as exc:
+            diag["sdk_files_err"] = str(exc)
 
     if hasattr(project_client, "files") and hasattr(project_client.files, "get_content"):
         try:
             res = project_client.files.get_content(file_id)
             data = _bytes_from_response_obj(res)
             if data:
-                return data, "project.files.get_content"
-        except Exception:
-            pass
+                return data, "project.files.get_content", diag
+        except Exception as exc:
+            diag["proj_files_err"] = str(exc)
 
-    return None, None
+    rest_bytes, rest_diag = _rest_probe_file(endpoint, token, file_id, container_id)
+    diag.update(rest_diag)
+    if rest_bytes:
+        return rest_bytes, "rest_probe", diag
+
+    return None, None, diag
 
 
 def _list_container_files(openai_client, container_id: str) -> list[dict]:
@@ -341,7 +379,9 @@ def _collect_refs_and_containers(
     walk(payload)
 
 
-def extract_attachments(resp, openai_client, project_client) -> tuple[list[dict], list[dict], dict]:
+def extract_attachments(
+    resp, openai_client, project_client, endpoint: str, token: str | None
+) -> tuple[list[dict], list[dict], dict]:
     resp_dict = _to_dict(resp)
     raw_refs: list[tuple[str, str | None, str | None, str]] = []
     container_ids: list[str] = []
@@ -398,10 +438,10 @@ def extract_attachments(resp, openai_client, project_client) -> tuple[list[dict]
             continue
         seen.add(key)
 
-        raw_bytes, method = _read_file_bytes(
-            openai_client, project_client, file_id=fid, container_id=cid
+        raw_bytes, method, diag = _read_file_bytes(
+            openai_client, project_client, endpoint, token, file_id=fid, container_id=cid
         )
-        filename = _guess_filename(fid, path_hint)
+        filename = Path(str(path_hint)).name if path_hint else fid.replace("/", "_")
         mime, _ = mimetypes.guess_type(filename)
         if not mime and raw_bytes and raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
             mime = "image/png"
@@ -416,6 +456,7 @@ def extract_attachments(resp, openai_client, project_client) -> tuple[list[dict]
                 "filename": filename,
                 "downloaded": bool(raw_bytes),
                 "method": method,
+                "diag": diag,
             }
         )
 
@@ -441,9 +482,6 @@ def extract_attachments(resp, openai_client, project_client) -> tuple[list[dict]
 
 
 def render_attachments(attachments: list[dict], key_prefix: str) -> None:
-    if not attachments:
-        return
-
     for idx, att in enumerate(attachments):
         filename = att["filename"]
         data = att["data"]
@@ -480,6 +518,7 @@ def run_agent_turn(user_prompt: str) -> tuple[str, dict | None, list[dict], dict
             allow_preview=True,
         ) as project_client,
     ):
+        token = _bearer_token(credential)
         openai_client = project_client.get_openai_client(agent_name=agent_name)
 
         conversation_id = st.session_state.get("conversation_id")
@@ -500,9 +539,9 @@ def run_agent_turn(user_prompt: str) -> tuple[str, dict | None, list[dict], dict
                 input=[{"role": "user", "content": user_prompt}],
             )
 
-        reply = extract_reply(response)
+        reply = extract_reply_exact(response)
         attachments, debug_refs, debug_payload = extract_attachments(
-            response, openai_client, project_client
+            response, openai_client, project_client, endpoint, token
         )
 
     elapsed = time.perf_counter() - start
