@@ -1,12 +1,14 @@
+import csv
+import io
 import json
 import mimetypes
+import os
 from pathlib import Path
 import re
 import time
 import streamlit as st
 from azure.ai.projects import AIProjectClient
 from azure.identity import DefaultAzureCredential
-import os
 
 # ---------------------------------------------------------------------------
 # 1. Credential Sync (Entra ID Service Principal -> env for DefaultAzureCredential)
@@ -124,22 +126,10 @@ def _to_dict(obj) -> dict:
 
 
 def _clean_sandbox_links(text: str) -> str:
-    # Replace [label](sandbox:/mnt/data/chart.png) with label
     text = re.sub(r"\[([^\]]+)\]\(sandbox:[^)]+\)", r"\1", text)
-    # Remove bare (sandbox:/mnt/data/chart.png) or sandbox:/mnt/data/chart.png tokens
     text = re.sub(r"\(\s*sandbox:[^)]+\)", "", text)
     text = re.sub(r"\bsandbox:/[^\s)\]]+", "", text)
     return text.strip()
-
-
-def _extract_sandbox_filenames(text: str) -> list[str]:
-    matches = re.findall(r"sandbox:(/[^\s)\]]+)", text or "")
-    names: list[str] = []
-    for path in matches:
-        name = Path(path).name
-        if name and name not in names:
-            names.append(name)
-    return names
 
 
 def extract_reply(resp) -> str:
@@ -236,7 +226,6 @@ def _read_file_bytes(
     file_id: str,
     container_id: str | None = None,
 ) -> tuple[bytes | None, str | None]:
-    # 1. Container files content API (Responses / Code Interpreter)
     if container_id and hasattr(openai_client, "containers"):
         containers_api = openai_client.containers
         files_api = getattr(containers_api, "files", None)
@@ -254,7 +243,6 @@ def _read_file_bytes(
                 except Exception:
                     continue
 
-    # 2. Standard OpenAI Files API on the bound project client
     if hasattr(openai_client, "files") and hasattr(openai_client.files, "content"):
         try:
             res = openai_client.files.content(file_id)
@@ -264,7 +252,6 @@ def _read_file_bytes(
         except Exception:
             pass
 
-    # 3. Foundry project client files fallback (if exposed)
     if hasattr(project_client, "files") and hasattr(project_client.files, "get_content"):
         try:
             res = project_client.files.get_content(file_id)
@@ -304,7 +291,12 @@ def _list_container_files(openai_client, container_id: str) -> list[dict]:
     return found
 
 
-def _collect_refs_from_dict(payload: dict, refs: list[tuple[str, str | None, str | None, str]], source: str) -> None:
+def _collect_refs_and_containers(
+    payload: dict,
+    refs: list[tuple[str, str | None, str | None, str]],
+    container_ids: list[str],
+    source: str,
+) -> None:
     def walk(node, container_hint: str | None = None):
         if isinstance(node, dict):
             local_container = (
@@ -313,6 +305,8 @@ def _collect_refs_from_dict(payload: dict, refs: list[tuple[str, str | None, str
                 if isinstance(node.get("container"), dict)
                 else node.get("container_id")
             ) or container_hint
+            if local_container and str(local_container) not in container_ids:
+                container_ids.append(str(local_container))
 
             node_type = str(node.get("type") or "")
             if node_type in ("container_file_citation", "file_citation", "file_path"):
@@ -321,21 +315,30 @@ def _collect_refs_from_dict(payload: dict, refs: list[tuple[str, str | None, str
                 if fid:
                     refs.append((str(fid), local_container, path_hint, f"{source}:{node_type}"))
 
-            # Direct file/image fields on output blocks
             if node_type in ("image_generation_call", "file_output", "container_file"):
                 fid = node.get("file_id") or node.get("id")
                 path_hint = node.get("filename") or node.get("path")
                 if fid:
                     refs.append((str(fid), local_container, path_hint, f"{source}:{node_type}"))
 
-            # Code interpreter outputs sometimes hold file_id / image_url / output files
             if "file_ids" in node and isinstance(node["file_ids"], list):
                 for fid in node["file_ids"]:
                     if fid:
                         refs.append((str(fid), local_container, None, f"{source}:file_ids"))
 
             for k, v in node.items():
-                if k in ("container_file_citation", "file_citation", "annotations", "content", "output", "outputs", "result", "results", "container"):
+                if k in (
+                    "container_file_citation",
+                    "file_citation",
+                    "annotations",
+                    "content",
+                    "output",
+                    "outputs",
+                    "result",
+                    "results",
+                    "container",
+                    "tools",
+                ):
                     walk(v, local_container)
         elif isinstance(node, list):
             for entry in node:
@@ -347,10 +350,13 @@ def _collect_refs_from_dict(payload: dict, refs: list[tuple[str, str | None, str
 def extract_attachments(resp, openai_client, project_client) -> tuple[list[dict], list[dict], dict]:
     resp_dict = _to_dict(resp)
     raw_refs: list[tuple[str, str | None, str | None, str]] = []
+    container_ids: list[str] = []
 
-    # Collect from structured SDK objects first
     for item in getattr(resp, "output", []) or []:
         item_container = getattr(item, "container_id", None)
+        if item_container and str(item_container) not in container_ids:
+            container_ids.append(str(item_container))
+
         for content in getattr(item, "content", []) or []:
             for ann in getattr(content, "annotations", []) or []:
                 ann_dict = _to_dict(ann)
@@ -365,6 +371,8 @@ def extract_attachments(resp, openai_client, project_client) -> tuple[list[dict]
                     or getattr(ann, "container_id", None)
                     or item_container
                 )
+                if cid and str(cid) not in container_ids:
+                    container_ids.append(str(cid))
                 path_hint = (
                     nested.get("filename")
                     or nested.get("path")
@@ -380,30 +388,14 @@ def extract_attachments(resp, openai_client, project_client) -> tuple[list[dict]
             if fid:
                 raw_refs.append((str(fid), item_container, None, f"sdk:{item_type}"))
 
-    # Also walk dumped JSON for nested structures the typed attrs might omit
-    _collect_refs_from_dict(resp_dict, raw_refs, source="dump")
+    _collect_refs_and_containers(resp_dict, raw_refs, container_ids, source="dump")
 
-    # Discover any container IDs from tools / output so we can match sandbox filenames if needed
-    container_ids: list[str] = []
-    for _, cid, _, _ in raw_refs:
-        if cid and cid not in container_ids:
-            container_ids.append(cid)
-    for tool in getattr(resp, "tools", []) or []:
-        td = _to_dict(tool)
-        container = td.get("container")
-        if isinstance(container, dict) and container.get("id"):
-            cid = str(container["id"])
-            if cid not in container_ids:
-                container_ids.append(cid)
-
-    sandbox_names = _extract_sandbox_filenames(getattr(resp, "output_text", "") or "")
-    if sandbox_names and container_ids:
-        for cid in container_ids:
-            for entry in _list_container_files(openai_client, cid):
-                if entry["filename"] in sandbox_names:
-                    raw_refs.append(
-                        (entry["file_id"], cid, entry["filename"], "container_list_match")
-                    )
+    # Pull all files from any discovered Code Interpreter container so un-cited artifacts still download
+    for cid in container_ids:
+        for entry in _list_container_files(openai_client, cid):
+            raw_refs.append(
+                (entry["file_id"], cid, entry["filename"], "container_list")
+            )
 
     seen: set[tuple[str | None, str]] = set()
     attachments: list[dict] = []
@@ -452,13 +444,39 @@ def extract_attachments(resp, openai_client, project_client) -> tuple[list[dict]
     debug_payload = {
         "output_types": [getattr(i, "type", None) for i in (getattr(resp, "output", []) or [])],
         "container_ids_seen": container_ids,
-        "sandbox_filenames_seen": sandbox_names,
         "response_excerpt": json.loads(json.dumps(resp_dict, default=str)) if resp_dict else {},
     }
     return attachments, debug_refs, debug_payload
 
 
-def render_attachments(attachments: list[dict], key_prefix: str) -> None:
+def _extract_markdown_tables_as_csvs(markdown_text: str) -> list[tuple[str, str]]:
+    lines = (markdown_text or "").splitlines()
+    tables: list[tuple[str, str]] = []
+    i = 0
+    while i < len(lines) - 1:
+        if "|" in lines[i] and re.match(r"^\s*\|?[\s:-]+\|[\s|:-]*$", lines[i + 1]):
+            block = [lines[i]]
+            i += 2
+            while i < len(lines) and "|" in lines[i]:
+                block.append(lines[i])
+                i += 1
+            rows = []
+            for row in block:
+                cells = [c.strip() for c in row.strip().strip("|").split("|")]
+                rows.append(cells)
+            if len(rows) >= 2:
+                buf = io.StringIO()
+                writer = csv.writer(buf)
+                writer.writerows(rows)
+                tables.append((f"table_{len(tables) + 1}.csv", buf.getvalue()))
+        else:
+            i += 1
+    return tables
+
+
+def render_attachments(
+    attachments: list[dict], reply_text: str, key_prefix: str
+) -> None:
     for idx, att in enumerate(attachments):
         filename = att["filename"]
         data = att["data"]
@@ -474,6 +492,25 @@ def render_attachments(attachments: list[dict], key_prefix: str) -> None:
             mime=mime or "application/octet-stream",
             key=f"{key_prefix}_{idx}_{att['file_id']}",
         )
+
+    if not attachments and reply_text:
+        tables = _extract_markdown_tables_as_csvs(reply_text)
+        cols = st.columns(min(3, 1 + len(tables)))
+        cols[0].download_button(
+            label="Download Report (MD)",
+            data=reply_text.encode("utf-8"),
+            file_name="olist_cx_report.md",
+            mime="text/markdown",
+            key=f"{key_prefix}_md_fallback",
+        )
+        for t_idx, (t_name, t_csv) in enumerate(tables[:2], start=1):
+            cols[t_idx].download_button(
+                label=f"Download {t_name}",
+                data=t_csv.encode("utf-8"),
+                file_name=t_name,
+                mime="text/csv",
+                key=f"{key_prefix}_csv_fallback_{t_idx}",
+            )
 
 
 def run_agent_turn(user_prompt: str) -> tuple[str, dict | None, list[dict], dict]:
@@ -503,10 +540,17 @@ def run_agent_turn(user_prompt: str) -> tuple[str, dict | None, list[dict], dict
             conversation_id = conversation.id
             st.session_state["conversation_id"] = conversation_id
 
-        response = openai_client.responses.create(
-            conversation=conversation_id,
-            input=[{"role": "user", "content": user_prompt}],
-        )
+        try:
+            response = openai_client.responses.create(
+                conversation=conversation_id,
+                input=[{"role": "user", "content": user_prompt}],
+                include=["code_interpreter_call.outputs"],
+            )
+        except TypeError:
+            response = openai_client.responses.create(
+                conversation=conversation_id,
+                input=[{"role": "user", "content": user_prompt}],
+            )
 
         reply = extract_reply(response)
         attachments, debug_refs, debug_payload = extract_attachments(
@@ -608,7 +652,11 @@ for i, msg in enumerate(st.session_state.messages):
     with st.chat_message(msg["role"]):
         st.markdown(msg["content"])
         if msg["role"] == "assistant":
-            render_attachments(msg.get("attachments", []), key_prefix=f"hist_{i}")
+            render_attachments(
+                msg.get("attachments", []),
+                msg.get("content", ""),
+                key_prefix=f"hist_{i}",
+            )
         if msg.get("meta") and show_telemetry:
             m = msg["meta"]
             st.caption(
@@ -644,12 +692,11 @@ if active_prompt:
                 debug_payload = {}
 
         st.markdown(reply)
-        render_attachments(attachments, key_prefix=f"live_{turn_idx}")
-        if not attachments and "sandbox" in (reply or "").lower():
-            st.info(
-                "The model referenced a sandbox file, but no downloadable file ID was returned "
-                "in the response payload. Toggle **Inspect raw response payload** in the sidebar "
-                "to confirm whether your Foundry preview exposes container file downloads."
+        render_attachments(attachments, reply, key_prefix=f"live_{turn_idx}")
+        if not attachments:
+            st.caption(
+                "No container file IDs were returned in this response; Markdown/CSV export "
+                "buttons are provided above. Toggle **Inspect raw response payload** to verify."
             )
         if meta:
             st.session_state.last_meta = meta
